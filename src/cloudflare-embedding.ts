@@ -1,7 +1,14 @@
+import {
+  CloudflareNeuronBudgetError,
+  CLOUDFLARE_DAILY_NEURON_BUDGET_ERROR,
+  recordCloudflareNeurons,
+  reserveCloudflareNeurons,
+} from './cloudflare-usage.js';
+export { CLOUDFLARE_DAILY_NEURON_BUDGET_ERROR } from './cloudflare-usage.js';
+
 const MODEL_ID = '@cf/baai/bge-m3';
 export const CLOUDFLARE_EMBEDDING_DIMENSION = 1024;
 export const CLOUDFLARE_MAX_INPUT_TOKENS = 60_000;
-
 const getAccountId = (): string => process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || '';
 const getApiToken = (): string => process.env.CLOUDFLARE_API_TOKEN?.trim() || '';
 const getModelId = (): string => process.env.THREADSHELF_EMBEDDING_MODEL?.trim() || MODEL_ID;
@@ -186,11 +193,32 @@ const parseVectors = (payload: OpenAiEmbeddingResponse, expected: number): numbe
   });
 };
 
-export const embedWithCloudflare = async (texts: readonly string[]): Promise<number[][]> => {
+type CommitEmbeddings = (texts: readonly string[], vectors: readonly number[][]) => Promise<void>;
+
+const embedCloudflareBatch = async (
+  texts: readonly string[],
+  allowContentFallback: boolean,
+  commit?: CommitEmbeddings,
+): Promise<number[][]> => {
   if (texts.length === 0) return [];
   const { endpoint, model, token } = apiConfig();
   for (let attempt = 0; attempt < 4; attempt++) {
     await waitForRequestSlot();
+    let reservation: Awaited<ReturnType<typeof reserveCloudflareNeurons>>;
+    try {
+      reservation = await reserveCloudflareNeurons(texts, model);
+    } catch (error) {
+      if (error instanceof CloudflareNeuronBudgetError) {
+        if (commit && texts.length > 1) {
+          const midpoint = Math.ceil(texts.length / 2);
+          const first = await embedCloudflareBatch(texts.slice(0, midpoint), allowContentFallback, commit);
+          const second = await embedCloudflareBatch(texts.slice(midpoint), allowContentFallback, commit);
+          return [...first, ...second];
+        }
+        throw new CloudflareRateLimitError(error.message, error.retryAt, error.code);
+      }
+      throw error;
+    }
     let response: Response;
     try {
       response = await fetch(endpoint, {
@@ -200,6 +228,7 @@ export const embedWithCloudflare = async (texts: readonly string[]): Promise<num
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ model, input: texts }),
+        signal: AbortSignal.timeout(60_000),
       });
     } catch (error) {
       if (attempt === 3) throw error;
@@ -236,9 +265,44 @@ export const embedWithCloudflare = async (texts: readonly string[]): Promise<num
     } catch {
       if (response.ok) throw new Error(`Workers AI returned invalid JSON (${response.status})`);
     }
-    if (response.ok) return parseVectors(payload, texts.length);
+    if (response.ok) {
+      const neuronHeader = response.headers.get('cf-ai-neurons');
+      const actualNeurons = neuronHeader === null ? Number.NaN : Number(neuronHeader);
+      if (!Number.isFinite(actualNeurons) || actualNeurons < 0) {
+        throw new CloudflareRateLimitError(
+          `${CLOUDFLARE_DAILY_NEURON_BUDGET_ERROR}: Cloudflare omitted actual Neuron usage; retry after ${new Date(reservation.retryAt).toISOString()}`,
+          reservation.retryAt,
+          'THREADSHELF_NEURON_USAGE_MISSING',
+        );
+      }
+      await recordCloudflareNeurons(reservation, actualNeurons);
+      const vectors = parseVectors(payload, texts.length);
+      await commit?.(texts, vectors);
+      return vectors;
+    }
 
     const { message, code } = errorDetails(payload, body.trim().slice(0, 500));
+    if (response.status === 400 && String(code) === '8006' && allowContentFallback) {
+      if (texts.length === 1) {
+        console.warn(
+          '[embedding:cloudflare] retrying one input as a JSON-quoted string after error 8006',
+        );
+        return embedCloudflareBatch(
+          [JSON.stringify(texts[0])],
+          false,
+          commit ? (_quoted, vectors) => commit(texts, vectors) : undefined,
+        );
+      }
+
+      const midpoint = Math.ceil(texts.length / 2);
+      console.warn(
+        `[embedding:cloudflare] splitting ${texts.length} inputs after error 8006 to isolate the rejected input`,
+      );
+      const first = await embedCloudflareBatch(texts.slice(0, midpoint), true, commit);
+      const second = await embedCloudflareBatch(texts.slice(midpoint), true, commit);
+      return [...first, ...second];
+    }
+
     if (response.status >= 500 && attempt < 3) {
       await delay(Math.min(1_000 * 2 ** attempt, 15_000));
       continue;
@@ -250,5 +314,13 @@ export const embedWithCloudflare = async (texts: readonly string[]): Promise<num
   throw new Error(`Embedding API ${model} request exhausted retries`);
 };
 
-/** UTF-8 bytes conservatively bound tokenizer output for chunk splitting. */
-export const countCloudflareInputTokens = (text: string): number => Buffer.byteLength(text, 'utf8');
+export const embedWithCloudflare = async (
+  texts: readonly string[],
+  commit?: CommitEmbeddings,
+): Promise<number[][]> => embedCloudflareBatch(texts, true, commit);
+
+/** UTF-8 byte count conservatively bounds tokenizer output for chunk splitting and budgeting. */
+export const countCloudflareInputBytes = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+/** @deprecated Use countCloudflareInputBytes; this value is an upper bound, not a tokenizer count. */
+export const countCloudflareInputTokens = countCloudflareInputBytes;

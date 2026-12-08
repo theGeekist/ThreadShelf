@@ -18,6 +18,28 @@ for current limits and pricing. BGE-M3 vectors have 1,024 dimensions in this
 integration. They cannot be mixed with the existing 384-dimensional MiniLM
 vectors, even though both models embed the same text.
 
+ThreadShelf uses Workers AI's full 10,000-Neuron daily free allocation as its
+UTC-day reservation ceiling. Before sending, it queries
+Cloudflare's account GraphQL analytics (`aiInferenceAdaptiveGroups.sum.totalNeurons`)
+and reserves a conservative BGE-M3 estimate. After each successful embedding
+request it records the actual `cf-ai-neurons` response header in a locked,
+mode-0600 ledger shared by processes using the same ThreadShelf data directory.
+Cloudflare analytics also includes other workloads in the account; if the query
+fails, is incomplete, or the response omits actual Neuron usage, ThreadShelf stops
+sending until the next UTC day. Analytics may lag, so the local response ledger and conservative outstanding
+reservations protect the import between account-usage refreshes. The guard stops
+before a batch whose estimated usage cannot fit; the exact final consumption
+may be below the ceiling.
+
+Usage checks use `CLOUDFLARE_ANALYTICS_API_TOKEN` when configured. Otherwise,
+ThreadShelf makes a read-only account-list request through the authenticated
+default `cf` CLI profile before reading its OAuth access token. This lets the
+CLI renew an expired access token with its stored refresh token for unattended
+jobs. The profile must have Account Analytics Read access. A one-time device
+approval is needed only when initially signing in or after the refresh token is
+revoked; the Workers AI inference token remains separate and is used only for
+embedding requests.
+
 ## Configure
 
 Set these server environment variables (for example in the ignored root `.env`):
@@ -35,10 +57,24 @@ uses MiniLM and its matching local index.
 
 `CLOUDFLARE_EMBED_BATCH_SIZE` controls the reindex command's request batch size
 (default 64, maximum 128). Normal ingestion also uses the repository's bounded
-`EMBED_BATCH_SIZE` and token budget settings. Requests are paced at no more than
+`EMBED_BATCH_SIZE` and `EMBED_BATCH_TOKEN_BUDGET` settings. With Cloudflare, the
+budget uses UTF-8 bytes as a conservative token-count upper bound; it does not
+call a tokenizer. Requests are paced at no more than
 1,200 per minute in one process, below Cloudflare's published 3,000
-text-embedding requests per minute. A 429 response defers the stored index job until `Retry-After`, or until
-the next UTC midnight when Cloudflare identifies daily free-allocation exhaustion.
+text-embedding requests per minute. A 429 response defers the stored index job
+until `Retry-After`, or until the next UTC midnight when Cloudflare identifies
+daily free-allocation exhaustion. The Neuron budget stops before the protected daily ceiling and records the next
+UTC midnight as its retry time.
+
+For a resumable source-shard import, provide a private JSON manifest through
+`THREADSHELF_IMPORT_MANIFEST`, a private progress-ledger path through
+`THREADSHELF_IMPORT_LEDGER`, and an explicit new `LANCEDB_PATH`, then run
+`npm run ingest:queue`. The queue records each completed source file and stops
+cleanly at the Neuron budget. A daily systemd timer can run the same command after
+the UTC reset; the ledger skips completed files and retries the unfinished file.
+If Workers AI returns error 8006 for a particular input, ingestion bisects that
+batch and retries only the rejected text after JSON-quoting it; the archived
+conversation remains unchanged.
 
 Each LanceDB collection has an internal embedding profile recording its model,
 dimension, method, and generation state. ThreadShelf checks this profile before

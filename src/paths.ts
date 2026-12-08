@@ -97,6 +97,10 @@ const LAYOUT = {
   tools: { repo: ['.threadshelf', 'tools'], user: ['tools'] },
   modelCache: { repo: ['.threadshelf', 'model-cache'], user: ['model-cache'] },
   ingestJobs: { repo: ['.threadshelf', 'ingest-jobs.json'], user: ['ingest-jobs.json'] },
+  cloudflareUsage: {
+    repo: ['.threadshelf', 'cloudflare-usage.json'],
+    user: ['cloudflare-usage.json'],
+  },
   env: { repo: ['.env'], user: ['.env'] },
 } as const;
 

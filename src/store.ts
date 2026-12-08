@@ -6,15 +6,17 @@ import {
   getDimension,
   getEmbeddingLimits,
   getEmbeddingModelIdentity,
+  getEmbeddingProvider,
 } from './embedding.js';
 import { iterateTurnChunks, isIndexableText, splitTextByTokenBudget } from './chunking.js';
 import { streamEmbeddingsToStore } from './embedding-stream.js';
 import { validateTurns } from './validation.js';
 import type { Provider } from './parser.js';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { portableModelLabel } from './model-label.js';
-import { CloudflareRateLimitError } from './cloudflare-embedding.js';
+import { CloudflareRateLimitError, embedWithCloudflare } from './cloudflare-embedding.js';
+import { createEmbeddingCache, embeddingCacheTableName } from './embedding-cache.js';
 import { INDEX_METHOD_SEMANTIC } from './index-ledger.js';
 import {
   deleteIndexProfile,
@@ -97,7 +99,7 @@ const markCollectionIndexReady = async (collection: string): Promise<void> => {
     const pending = await threads
       .query()
       .where(
-        `collection = '${escapeSqlString(collection)}' AND indexPending NOT IN ('', 'invalid')`,
+        `collection = '${escapeSqlString(collection)}' AND indexPending NOT IN ('', 'invalid', 'superseded')`,
       )
       .limit(1)
       .toArray();
@@ -188,6 +190,31 @@ const upsertEmbeddedRows = async (
     tableCache.set(collection, created);
   }
   invalidateCollectionStats(collection);
+};
+
+export const isArchiveDelta = (sourceFile: string): boolean =>
+  /^delta-\d{12}-[a-f0-9]{64}\.json$/.test(basename(sourceFile));
+
+const isNumberedArchiveShard = (sourceFile: string): boolean =>
+  /^conversations-\d+\.json$/.test(basename(sourceFile));
+
+const durableCacheEnabled = () =>
+  process.env.THREADSHELF_DURABLE_EMBEDDING_CACHE === '1' && getEmbeddingProvider() === 'cloudflare';
+
+const withEmbeddingCache = async <T>(
+  fn: (cache: ReturnType<typeof createEmbeddingCache>) => Promise<T>,
+): Promise<T> => {
+  const profile = JSON.stringify([getEmbeddingModelIdentity(), 'normalized-v1-json-fallback']);
+  return withCollectionWriteLock(embeddingCacheTableName(profile), async () =>
+    fn(createEmbeddingCache(await getDb(), profile, getDimension())),
+  );
+};
+
+const preserveEmbeddedRows = async (collection: string, where: string): Promise<void> => {
+  if (!durableCacheEnabled()) return;
+  const table = await openTable(collection);
+  if (!table) return;
+  await withEmbeddingCache((cache) => cache.seed(table, where));
 };
 
 const deleteEmbeddedRows = async (collection: string, where: string): Promise<void> => {
@@ -621,7 +648,7 @@ export const listThreadSummaries = async (collection: string): Promise<ThreadSum
       tbl
         .query()
         .where(
-          `collection = '${escapeSqlString(collection)}' AND indexPending NOT IN ('delete', 'reset')`,
+          `collection = '${escapeSqlString(collection)}' AND indexPending NOT IN ('delete', 'reset', 'superseded')`,
         )
         .select(columns)
         .limit(Number.MAX_SAFE_INTEGER)
@@ -687,7 +714,7 @@ const conversationFromRow = (row: Record<string, unknown>): ThreadConversationIn
 const invalidThreadRows = (rows: Record<string, unknown>[]): Record<string, unknown>[] =>
   rows.filter(
     (row) =>
-      row.indexPending !== 'delete' && row.indexPending !== 'reset' && !conversationFromRow(row),
+      !['delete', 'reset', 'superseded'].includes(String(row.indexPending)) && !conversationFromRow(row),
   );
 
 const iterateThreadChunks = function* (
@@ -696,7 +723,7 @@ const iterateThreadChunks = function* (
   countTokens: (text: string) => number,
 ): Generator<ChunkRow> {
   for (const row of rows) {
-    if (row.indexPending === 'delete' || row.indexPending === 'reset') continue;
+    if (['delete', 'reset', 'superseded'].includes(String(row.indexPending))) continue;
     const conversation = conversationFromRow(row);
     if (!conversation) continue;
     let chunkIndex = 0;
@@ -744,7 +771,10 @@ const streamThreadRowsToIndex = async (
     maxInputTokens,
     countTokens: limits.countTokens,
     embedBatch: async (batch) => {
-      const vectors = await embed(batch.map((chunk) => chunk.text));
+      const texts = batch.map((chunk) => chunk.text);
+      const vectors = durableCacheEnabled()
+        ? await withEmbeddingCache((cache) => cache.embed(texts, embedWithCloudflare))
+        : await embed(texts);
       return batch.map((chunk, index) => rowFromEmbeddedChunk(chunk, vectors[index]!));
     },
     writeBatch: (batch) => upsertEmbeddedRows(collection, batch),
@@ -792,7 +822,21 @@ export const replaceImportedFiles = async (
       const next: Record<string, unknown>[] = [];
       const matched = new Set<string>();
       for (const file of files) {
-        const conversations = file.conversations.map((conversation) => {
+        if (isArchiveDelta(file.sourceFile) && durableCacheEnabled()) {
+          const keys = [...new Set(file.conversations.map((conversation) => conversation.key))];
+          for (const key of keys) {
+            if (!key) continue;
+            await preserveEmbeddedRows(collection, `conversationKey = '${escapeSqlString(key)}'`);
+          }
+        }
+        const conversations = file.conversations.filter((conversation) => {
+          const key = JSON.stringify([file.sourceFile, conversation.key]);
+          const old = previousByKey.get(key);
+          if (options.clearFirst || old?.indexPending !== 'superseded') return true;
+          matched.add(key);
+          next.push(old);
+          return false;
+        }).map((conversation) => {
           const old = previousByKey.get(JSON.stringify([file.sourceFile, conversation.key]));
           if (!old || old.indexPending === 'delete') return conversation;
           matched.add(JSON.stringify([file.sourceFile, conversation.key]));
@@ -849,8 +893,13 @@ export const replaceImportedFiles = async (
       }
       // Missing/changed keys retain the full old branch if it has local authorship.
       for (const old of previous) {
+        if (old.indexPending === 'superseded' && !options.clearFirst &&
+          !matched.has(JSON.stringify([old.sourceFile, old.conversationKey]))) {
+          next.push(old);
+          continue;
+        }
         if (
-          ['delete', 'reset'].includes(String(old.indexPending)) ||
+          ['delete', 'reset', 'superseded'].includes(String(old.indexPending)) ||
           matched.has(JSON.stringify([old.sourceFile, old.conversationKey]))
         )
           continue;
@@ -889,6 +938,7 @@ export const replaceImportedFiles = async (
       const chunkScope = options.clearFirst
         ? 'true'
         : files.map((file) => `sourceFile = '${escapeSqlString(file.sourceFile)}'`).join(' OR ');
+      await preserveEmbeddedRows(collection, chunkScope);
       await deleteEmbeddedRows(collection, chunkScope);
       // Once archive publication succeeds, finish the index commit even if the
       // importing client disconnects. The durable marker still protects search.
@@ -903,7 +953,7 @@ export const replaceImportedFiles = async (
           await withCollectionWriteLock(THREADS_TABLE, async () => {
             const tbl = await openTable(THREADS_TABLE);
             await tbl?.update({
-              where: `(${scope}) AND indexPending NOT IN ('', 'invalid')`,
+              where: `(${scope}) AND indexPending NOT IN ('', 'invalid', 'superseded')`,
               values: {
                 indexAttempts: 0,
                 indexRetryAt: error.retryAt,
@@ -959,7 +1009,7 @@ const acknowledgeIndexLocked = async (
     );
   await tbl.delete(`(${where}) AND indexPending IN ('delete', 'reset')`);
   await tbl.update({
-    where: `(${where}) AND indexPending NOT IN ('', 'invalid')`,
+    where: `(${where}) AND indexPending NOT IN ('', 'invalid', 'superseded')`,
     values: {
       indexPending: '',
       indexAttempts: 0,
@@ -991,7 +1041,7 @@ export const indexStoredFile = async (
         indexScope(collection, sourceFile),
       );
       const { where, reset, rows } = snapshot;
-      if (!rows.some((row) => row.indexPending && row.indexPending !== 'invalid')) return 0;
+      if (!rows.some((row) => row.indexPending && !['invalid', 'superseded'].includes(String(row.indexPending)))) return 0;
       const full =
         reset || rows.some((row) => row.indexPending === 'all' || row.indexPending === 'delete');
       try {
@@ -999,9 +1049,10 @@ export const indexStoredFile = async (
         const vectorScope = reset
           ? 'true'
           : `sourceFile = '${escapeSqlString(sourceFile)}'${full ? '' : ' AND createdInThreadShelf = true'}`;
+        await preserveEmbeddedRows(collection, vectorScope);
         await deleteEmbeddedRows(collection, vectorScope);
         const indexableRows = rows.filter(
-          (row) => row.indexPending !== 'delete' && row.indexPending !== 'reset',
+          (row) => !['delete', 'reset', 'superseded'].includes(String(row.indexPending)),
         );
         const chunkCount = indexableRows.length
           ? await streamThreadRowsToIndex(
@@ -1035,7 +1086,7 @@ export const indexStoredFile = async (
             : Math.max(0, ...rows.map((row) => Number(row.indexAttempts) || 0)) + 1;
           const tbl = await openTable(THREADS_TABLE);
           await tbl?.update({
-            where: `(${where}) AND indexPending NOT IN ('', 'invalid')`,
+            where: `(${where}) AND indexPending NOT IN ('', 'invalid', 'superseded')`,
             values: {
               indexAttempts: attempts,
               indexRetryAt: rateLimited
@@ -1055,6 +1106,66 @@ export const indexStoredFile = async (
     throw new StoredThreadWriteError(
       'Archive changed repeatedly while embedding; indexing remains pending',
     );
+  });
+
+/** True only when the immutable delta's archive and vector publication were acknowledged. */
+export const archiveDeltaReady = async (collection: string, sourceFile: string): Promise<boolean> => {
+  if (!isArchiveDelta(sourceFile)) return false;
+  const rows = await readThreadScope(threadFileFilter(collection, sourceFile));
+  return rows.length > 0 && rows.every((row) => ['', 'superseded'].includes(String(row.indexPending)));
+};
+
+/** Keep historical archive rows, but retire their searchable projection after a
+ * complete replacement is durable. Numbered shards can contain segments of the
+ * same conversation, so retirement is by native key, not by whole file. */
+export const publishArchiveDelta = async (collection: string, sourceFile: string): Promise<number> =>
+  withCollectionWriteLock(collection, async () => {
+    if (!isArchiveDelta(sourceFile)) throw new Error('Not an immutable archive delta');
+    const current = await readThreadScope(threadFileFilter(collection, sourceFile));
+    if (!current.length || current.some((row) => !['', 'superseded'].includes(String(row.indexPending)))) {
+      throw new Error('Archive delta is not durably indexed');
+    }
+    let retired = 0;
+    for (const row of current) {
+      const key = String(row.conversationKey);
+      if (!key.startsWith('openai:') && !key.startsWith('anthropic:')) continue;
+      const keyWhere = `collection = '${escapeSqlString(collection)}' AND conversationKey = '${escapeSqlString(key)}'`;
+      const related = (await readThreadScope(keyWhere)).filter((candidate) => {
+        const file = String(candidate.sourceFile);
+        return dirname(file) === dirname(sourceFile) && (isArchiveDelta(file) || isNumberedArchiveShard(file));
+      });
+      const readyDeltas = related.filter((candidate) =>
+        isArchiveDelta(String(candidate.sourceFile)) && candidate.indexPending === '');
+      const latest = readyDeltas.map((candidate) => String(candidate.sourceFile)).sort().at(-1);
+      if (!latest) continue;
+      for (const previous of related) {
+        const oldFile = String(previous.sourceFile);
+        if (oldFile >= latest || !['', 'superseded'].includes(String(previous.indexPending))) continue;
+        // A locally authored continuation needs an explicit merge, not deletion.
+        if (previous.hasThreadShelfTurns || previous.createdInThreadShelf) {
+          console.warn('[ingest:queue] retained historical thread with locally authored turns');
+          continue;
+        }
+        const where = `${keyWhere} AND sourceFile = '${escapeSqlString(oldFile)}'`;
+        const marked = await withCollectionWriteLock(THREADS_TABLE, async () => {
+          const tbl = await openTable(THREADS_TABLE);
+          if (!tbl) throw new Error('Missing archive thread table');
+          const [fresh] = await readThreadScope(where);
+          if (!fresh || fresh.hasThreadShelfTurns || fresh.createdInThreadShelf ||
+              !['', 'superseded'].includes(String(fresh.indexPending))) return false;
+          if (fresh.indexPending !== 'superseded') {
+            await tbl.update({ where, values: { indexPending: 'superseded' } });
+          }
+          return true;
+        });
+        if (!marked) continue;
+        await deleteEmbeddedRows(collection,
+          `sourceFile = '${escapeSqlString(oldFile)}' AND conversationKey = '${escapeSqlString(key)}'`);
+        retired++;
+      }
+    }
+    invalidateCollectionStats(collection);
+    return retired;
   });
 
 export const deleteStoredFile = async (collection: string, sourceFile: string): Promise<void> =>
@@ -1078,7 +1189,7 @@ export const recoverPendingIndexes = (
     await ensureThreadsSchema(tbl);
     const rows = await tbl
       .query()
-      .where("indexPending NOT IN ('', 'invalid')")
+      .where("indexPending NOT IN ('', 'invalid', 'superseded')")
       .select([
         'collection',
         'sourceFile',
@@ -1170,13 +1281,13 @@ const readyIndexFilter = async (
   const rows = await tbl
     .query()
     .where(
-      `collection = '${escapeSqlString(collection)}' AND indexPending IN ('local', 'all', 'delete', 'reset', 'invalid')`,
+      `collection = '${escapeSqlString(collection)}' AND indexPending IN ('local', 'all', 'delete', 'reset', 'invalid', 'superseded')`,
     )
     .select(['sourceFile', 'conversationKey', 'indexPending'])
     .limit(Number.MAX_SAFE_INTEGER)
     .toArray();
   const excluded = rows.map((row) =>
-    row.indexPending === 'invalid'
+    ['invalid', 'superseded'].includes(String(row.indexPending))
       ? `(sourceFile = '${escapeSqlString(String(row.sourceFile))}' AND conversationKey = '${escapeSqlString(String(row.conversationKey))}')`
       : row.indexPending === 'local' && vectorColumns.has('createdInThreadShelf')
         ? `(sourceFile = '${escapeSqlString(String(row.sourceFile))}' AND createdInThreadShelf = true)`

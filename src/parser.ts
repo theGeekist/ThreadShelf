@@ -700,9 +700,17 @@ const buildOpenAIConversations = (data: unknown, options: ParseOptions = {}): Co
 
   for (const [index, conversation] of sourceConversations.entries()) {
     const path = getOpenAIConversationPath(conversation);
+    const reconciled = conversation.threadshelf_reconciled_tree === true;
+    const selected = new Set(path);
+    const alternate = reconciled
+      ? (Object.values((conversation.mapping ?? {}) as AnyObj) as AnyObj[])
+        .filter((node) => !selected.has(node))
+        .sort((a,b) => getOpenAINodeCreateTime(a) - getOpenAINodeCreateTime(b))
+      : [];
+    const seen = new Set<string>();
     const turns: Turn[] = [];
 
-    for (const node of path) {
+    for (const node of [...path, ...alternate]) {
       const message = node?.message as AnyObj | undefined;
       const role = (message?.author as AnyObj)?.role as string | undefined;
       const text = extractOpenAIText(message?.content);
@@ -710,6 +718,11 @@ const buildOpenAIConversations = (data: unknown, options: ParseOptions = {}): Co
       const createdAt = getTimestamp(message, conversation);
       if (!text) continue;
       if (role === 'assistant' && message && isOpenAITechnicalArtifact(message, text)) continue;
+      if (reconciled && (role === 'user' || role === 'assistant')) {
+        const identity = JSON.stringify([message?.id ?? node.id ?? text, role, text]);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+      }
 
       if (role === 'user' && includeUser) {
         turns.push(withMeta({ user: text }, { createdAt }));

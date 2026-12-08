@@ -98,6 +98,7 @@ describe('MCP stdio E2E', () => {
         const init = await client.send('initialize', {
           protocolVersion: '2024-11-05',
           capabilities: {},
+          clientInfo: { name: 'threadshelf-test', version: '1.0' },
         });
         assert.strictEqual(init.result.serverInfo.name, 'threadshelf-mcp');
         client.notify('notifications/initialized', {});
@@ -153,8 +154,11 @@ describe('MCP stdio E2E', () => {
         e.message += `\nMCP stderr:\n${stderr.join('')}`;
         throw e;
       } finally {
-        child.kill();
-        await once(child, 'exit');
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = once(child, 'exit');
+          child.kill();
+          await exited;
+        }
         await rm(tempRoot, { recursive: true, force: true });
       }
     },
@@ -183,7 +187,7 @@ describe('MCP stdio E2E', () => {
       child.stderr.on('data', (chunk) => stderr.push(String(chunk)));
       try {
         const client = makeClient(child);
-        await client.send('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+        await client.send('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'threadshelf-test', version: '1.0' } });
         client.notify('notifications/initialized', {});
         const call = async (name, args) => {
           const response = await client.send('tools/call', { name, arguments: args });
@@ -235,8 +239,11 @@ describe('MCP stdio E2E', () => {
         e.message += `\nMCP stderr:\n${stderr.join('')}`;
         throw e;
       } finally {
-        child.kill();
-        await once(child, 'exit');
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = once(child, 'exit');
+          child.kill();
+          await exited;
+        }
         await rm(tempRoot, { recursive: true, force: true });
       }
     },

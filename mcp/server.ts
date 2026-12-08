@@ -1,5 +1,7 @@
 #!/usr/bin/env tsx
 import { createInterface } from 'readline';
+import { Server } from '@modelcontextprotocol/server';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { open, readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -97,7 +99,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'search',
     description:
-      'Semantic search over the chosen collection. Returns ranked text snippets with source metadata.',
+      'Search indexed conversations using semantic similarity or exact case-insensitive keyword matching. Returns text snippets with source metadata; use sourceFile and conversationKey to read a matching conversation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,7 +197,8 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: 'read_thread',
-    description: 'Load and parse a full export file, returning the normalized turn array.',
+    description:
+      'Read one indexed conversation as normalized turns. Pass sourceFile and conversationKey from search; files containing several conversations require conversationKey. Source files are limited to 64 MiB.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -665,6 +668,21 @@ export const runServer = ({ input = process.stdin }: { input?: NodeJS.ReadableSt
   return { close: () => rl.close() };
 };
 
+/** Serve the existing capability handlers through the shared MCP SDK transport. */
+export const runSdkServer = async (): Promise<Server> => {
+  const server = new Server(SERVER_INFO, {
+    capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
+  });
+  const cached = { resultType: 'complete', ttlMs: 0, cacheScope: 'private' } as const;
+  server.setRequestHandler('tools/list', async () => ({ ...(await HANDLERS['tools/list']!({}) as object), ...cached }) as never);
+  server.setRequestHandler('tools/call', async (request) => ({ ...(await HANDLERS['tools/call']!(request.params as Record<string, unknown>) as object), resultType: 'complete' }) as never);
+  server.setRequestHandler('resources/list', async () => ({ ...(await HANDLERS['resources/list']!({}) as object), ...cached }) as never);
+  server.setRequestHandler('resources/templates/list', async () => ({ resourceTemplates: RESOURCE_TEMPLATES, ...cached }) as never);
+  server.setRequestHandler('resources/read', async (request) => ({ ...(await HANDLERS['resources/read']!(request.params as Record<string, unknown>) as object), ...cached }) as never);
+  await server.connect(new StdioServerTransport());
+  return server;
+};
+
 export const __testing__ = {
   HANDLERS,
   TOOL_DEFINITIONS,
@@ -691,5 +709,9 @@ const isEntrypoint = (() => {
 if (isEntrypoint) {
   const stopRecovery = startIndexRecovery();
   process.stdin.once('end', stopRecovery);
-  runServer();
+  runSdkServer().catch((error: Error) => {
+    stopRecovery();
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

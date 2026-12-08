@@ -61,6 +61,7 @@
     "check": "npm run check:repo && npm run lint && npx tsc --noEmit && npm test && npm run test:e2e && npm run build:client && npm run test:playwright",
     "parse": "tsx src/cli.ts",
     "ingest": "tsx src/ingest-cli.ts",
+    "ingest:queue": "tsx scripts/ingest-queue.ts",
     "search": "tsx src/search-cli.ts",
     "reindex:cloudflare": "tsx scripts/reindex-cloudflare.ts",
     "bench:search": "tsx scripts/search-benchmark.ts",
@@ -84,6 +85,7 @@
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
     "@lancedb/lancedb": "^0.29.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "express": "^5.2.1",
     "multer": "^2.2.0",
     "yauzl": "3.2.0"

@@ -811,6 +811,7 @@ CI runs the full gate on Linux and lightweight core checks on Windows.
 | `npm run mcp`                                        | Start the MCP stdio server.                                                         |
 | `npm run parse -- <file> -- [flags]`                 | Parse one export file (`--no-user`, `--no-thinking`, `--no-ai`).                    |
 | `npm run ingest -- <folder> [collection] -- [flags]` | Ingest a folder (`--clear`, `--watch`, `--debounce <ms>`).                          |
+| `npm run ingest:queue`                               | Resume a private JSON-shard import from its manifest and ledger.                    |
 | `npm run search -- "<query>" -- [flags]`             | Search from the CLI (`--mode keyword`, `--collection`, `--roles`, `--n`, `--json`). |
 | `npm run bench:ingest-stream`                        | Compare synthetic whole-array and streaming ingest time and memory.                 |
 | `npm run setup:llama`                                | Discover local `llama-server`; add `-- -- --check` or explicit install flags.       |
