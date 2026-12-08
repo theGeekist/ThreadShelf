@@ -711,18 +711,24 @@ const conversationFromRow = (row: Record<string, unknown>): ThreadConversationIn
   }
 };
 
-const invalidThreadRows = (rows: Record<string, unknown>[]): Record<string, unknown>[] =>
-  rows.filter(
-    (row) =>
-      !['delete', 'reset', 'superseded'].includes(String(row.indexPending)) && !conversationFromRow(row),
-  );
+type ArchiveRow = Record<string, unknown>;
+type ArchiveRows = Iterable<ArchiveRow> | AsyncIterable<ArchiveRow>;
 
-const iterateThreadChunks = function* (
-  rows: readonly Record<string, unknown>[],
+const invalidThreadRows = async function* (rows: ArchiveRows): AsyncGenerator<ArchiveRow> {
+  for await (const row of rows) {
+    if (!['delete', 'reset', 'superseded'].includes(String(row.indexPending)) && !conversationFromRow(row)) {
+      // Never retain unreadable conversation bodies in the acknowledgement list.
+      yield { collection: row.collection, sourceFile: row.sourceFile, conversationKey: row.conversationKey };
+    }
+  }
+};
+
+const iterateThreadChunks = async function* (
+  rows: ArchiveRows,
   maxInputTokens: number,
   countTokens: (text: string) => number,
-): Generator<ChunkRow> {
-  for (const row of rows) {
+): AsyncGenerator<ChunkRow> {
+  for await (const row of rows) {
     if (['delete', 'reset', 'superseded'].includes(String(row.indexPending))) continue;
     const conversation = conversationFromRow(row);
     if (!conversation) continue;
@@ -748,7 +754,7 @@ const iterateThreadChunks = function* (
 
 const streamThreadRowsToIndex = async (
   collection: string,
-  rows: readonly Record<string, unknown>[],
+  rows: ArchiveRows,
   options: ChunkWriteOptions,
   chunkFilter: (chunk: ChunkRow) => boolean = () => true,
 ): Promise<number> => {
@@ -758,8 +764,8 @@ const streamThreadRowsToIndex = async (
   let totalTokens = 0;
   let chunksWritten: number;
   await options.onEmbeddingProgress?.(0, undefined, 0);
-  const source = (function* () {
-    for (const chunk of iterateThreadChunks(rows, maxInputTokens, limits.countTokens)) {
+  const source = (async function* () {
+    for await (const chunk of iterateThreadChunks(rows, maxInputTokens, limits.countTokens)) {
       if (chunkFilter(chunk)) yield chunk;
     }
   })();
@@ -794,25 +800,83 @@ const readThreadScope = async (where: string): Promise<Record<string, unknown>[]
   return tbl.query().where(where).limit(Number.MAX_SAFE_INTEGER).toArray();
 };
 
-const snapshotFingerprint = (rows: Record<string, unknown>[]): string =>
-  createHash('sha256')
-    .update(JSON.stringify(rows.map((row) => JSON.stringify(row)).sort()))
-    .digest('hex');
+// An order-independent digest over the row multiset. The old implementation
+// sorted full JSON strings for the entire scope, doubling retained archive
+// content. Count + modular SHA-256 sum preserves multiplicity without a list.
+const scopeAccumulator = () => {
+  let count = 0, sum = 0n;
+  const mask = (1n << 256n) - 1n;
+  return {
+    add(row: ArchiveRow) {
+      const digest = createHash('sha256').update(JSON.stringify(row)).digest('hex');
+      count++;
+      sum = (sum + BigInt('0x' + digest)) & mask;
+    },
+    fingerprint: () => `${count}:${sum.toString(16).padStart(64, '0')}`,
+  };
+};
+const snapshotFingerprint = (rows: Iterable<ArchiveRow>): string => {
+  const accumulator = scopeAccumulator();
+  for (const row of rows) accumulator.add(row);
+  return accumulator.fingerprint();
+};
+
+const openArchiveSnapshot = async (where: string) => {
+  const existing = await openTable(THREADS_TABLE);
+  if (!existing) {
+    return { rows: async function* (): AsyncGenerator<ArchiveRow> {}, close() {} };
+  }
+  await ensureThreadsSchema(existing);
+  // A separate handle avoids mutating the shared writer's checked-out version.
+  const table = await (await getDb()).openTable(THREADS_TABLE);
+  try {
+    await table.checkoutLatest();
+    await table.checkout(await table.version());
+  } catch (error) {
+    table.close();
+    throw error;
+  }
+  return {
+    async *rows(): AsyncGenerator<ArchiveRow> {
+      for await (const batch of table.query().where(where).limit(Number.MAX_SAFE_INTEGER)) {
+        for (const row of batch) yield row as ArchiveRow;
+      }
+    },
+    close() { table.close(); },
+  };
+};
+
+const describeArchiveSnapshot = async (rows: ArchiveRows) => {
+  const accumulator = scopeAccumulator();
+  let pending = false, full = false, attempts = 0;
+  for await (const row of rows) {
+    accumulator.add(row);
+    const state = String(row.indexPending || '');
+    if (state && !['invalid', 'superseded'].includes(state)) pending = true;
+    if (state === 'all' || state === 'delete' || state === 'reset') full = true;
+    attempts = Math.max(attempts, Number(row.indexAttempts) || 0);
+  }
+  return { fingerprint: accumulator.fingerprint(), pending, full, attempts };
+};
+
+const currentScopeFingerprint = async (where: string): Promise<string> => {
+  const snapshot = await openArchiveSnapshot(where);
+  try { return (await describeArchiveSnapshot(snapshot.rows())).fingerprint; }
+  finally { snapshot.close(); }
+};
 
 // The archive is authoritative. A pending marker is committed WITH its turns;
 // the index can always be rebuilt after an interrupted second-table write.
 // clearFirst stages the entire folder before this single archive commit.
-export const replaceImportedFiles = async (
+const publishImportedArchive = async (
   collection: string,
   files: readonly ImportedFile[],
   options: ChunkWriteOptions & { readonly clearFirst?: boolean } = {},
-): Promise<number> =>
-  withCollectionWriteLock(collection, async () => {
-    await ensureCollectionIndexProfile(collection, { createIfMissing: true });
+): Promise<{scope: string; chunkScope: string} | undefined> => {
     const scope = options.clearFirst
       ? `collection = '${escapeSqlString(collection)}'`
       : files.map((file) => `(${threadFileFilter(collection, file.sourceFile)})`).join(' OR ');
-    if (!scope) return 0;
+    if (!scope) return undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       options.signal?.throwIfAborted();
       const previous = await withCollectionWriteLock(THREADS_TABLE, () => readThreadScope(scope));
@@ -912,7 +976,6 @@ export const replaceImportedFiles = async (
           continue;
         next.push({ ...old, indexPending: 'all', ...activeIndexLedgerFields() });
       }
-      const invalid = invalidThreadRows(next);
       const resetMarker = options.clearFirst
         ? threadRows(
             collection,
@@ -922,76 +985,55 @@ export const replaceImportedFiles = async (
             'reset',
           )
         : [];
-      let publishedSnapshot: Record<string, unknown>[] = [];
       const committed = await withCollectionWriteLock(THREADS_TABLE, async () => {
-        if (snapshotFingerprint(previous) !== snapshotFingerprint(await readThreadScope(scope)))
+        if (snapshotFingerprint(previous) !== await currentScopeFingerprint(scope))
           return false;
         options.signal?.throwIfAborted();
         await replaceThreadRowsLocked(scope, [...next, ...resetMarker]);
-        publishedSnapshot = await readThreadScope(scope);
         return true;
       });
       if (!committed) continue;
 
-      // Publish the pending marker before touching vectors. Search excludes the
-      // affected file (or the full collection for clearFirst) while batches land.
-      const chunkScope = options.clearFirst
-        ? 'true'
-        : files.map((file) => `sourceFile = '${escapeSqlString(file.sourceFile)}'`).join(' OR ');
-      await preserveEmbeddedRows(collection, chunkScope);
-      await deleteEmbeddedRows(collection, chunkScope);
-      // Once archive publication succeeds, finish the index commit even if the
-      // importing client disconnects. The durable marker still protects search.
-      let chunkCount: number;
-      try {
-        chunkCount = await streamThreadRowsToIndex(collection, next, {
-          ...options,
-          signal: undefined,
-        });
-      } catch (error) {
-        if (error instanceof CloudflareRateLimitError) {
-          await withCollectionWriteLock(THREADS_TABLE, async () => {
-            const tbl = await openTable(THREADS_TABLE);
-            await tbl?.update({
-              where: `(${scope}) AND indexPending NOT IN ('', 'invalid', 'superseded')`,
-              values: {
-                indexAttempts: 0,
-                indexRetryAt: error.retryAt,
-                indexError: error.message.slice(0, 500),
-                ...activeIndexLedgerFields(),
-              },
-            });
-          });
-        }
-        throw error;
-      }
-
-      const acknowledged = await withCollectionWriteLock(THREADS_TABLE, async () => {
-        if (
-          snapshotFingerprint(publishedSnapshot) !==
-          snapshotFingerprint(await readThreadScope(scope))
-        )
-          return false;
-        await acknowledgeIndexLocked(scope, invalid);
-        return true;
-      });
-      if (acknowledged) {
-        await markCollectionIndexReady(collection);
-        return chunkCount;
-      }
+      return {
+        scope,
+        chunkScope: options.clearFirst
+          ? 'true'
+          : files.map((file) => `sourceFile = '${escapeSqlString(file.sourceFile)}'`).join(' OR '),
+      };
     }
-    throw new StoredThreadWriteError(
-      'Archive changed repeatedly while embedding; retry the import',
-    );
+    throw new StoredThreadWriteError('Archive changed repeatedly during publication; retry the import');
+};
+
+export const replaceImportedFiles = async (
+  collection: string,
+  files: readonly ImportedFile[],
+  options: ChunkWriteOptions & { readonly clearFirst?: boolean } = {},
+): Promise<number> =>
+  withCollectionWriteLock(collection, async () => {
+    await ensureCollectionIndexProfile(collection, { createIfMissing: true });
+    const published = await publishImportedArchive(collection, files, options);
+    // Publication owns materialised reconciliation arrays. Release the import
+    // input before entering the potentially hours-long remote inference phase.
+    files = [];
+    if (!published) return 0;
+    const { scope, chunkScope } = published;
+    return indexCommittedArchive(collection, scope, chunkScope, {
+      ...options,
+      // A committed archive must keep its durable pending marker even if the
+      // initiating HTTP client disconnects.
+      signal: undefined,
+    }, true, true);
   });
 
 const acknowledgeIndexLocked = async (
   where: string,
-  invalid: Record<string, unknown>[] = [],
+  invalid: ArchiveRows = [],
 ): Promise<void> => {
   const tbl = await openTable(THREADS_TABLE);
   if (!tbl) return;
-  for (const row of invalid) {
+  let invalidCount = 0;
+  for await (const row of invalid) {
+    invalidCount++;
     await tbl.update({
       where: `${threadFileFilter(String(row.collection), String(row.sourceFile))} AND conversationKey = '${escapeSqlString(String(row.conversationKey))}'`,
       values: {
@@ -1003,9 +1045,9 @@ const acknowledgeIndexLocked = async (
       },
     });
   }
-  if (invalid.length)
+  if (invalidCount)
     console.error(
-      `[index:recovery] Preserved ${invalid.length} unreadable archive row(s); healthy conversations remain searchable.`,
+      `[index:recovery] Preserved ${invalidCount} unreadable archive row(s); healthy conversations remain searchable.`,
     );
   await tbl.delete(`(${where}) AND indexPending IN ('delete', 'reset')`);
   await tbl.update({
@@ -1020,70 +1062,49 @@ const acknowledgeIndexLocked = async (
   });
 };
 
-const indexScope = async (collection: string, sourceFile: string) => {
-  const collectionWhere = `collection = '${escapeSqlString(collection)}'`;
-  const reset = (await readThreadScope(`${collectionWhere} AND indexPending = 'reset'`)).length > 0;
-  const where = reset ? collectionWhere : threadFileFilter(collection, sourceFile);
-  return { where, reset, rows: await readThreadScope(where) };
-};
-
-// Only snapshot validation and publication hold the archive lock. Model loading
-// and inference never prevent unrelated chats from saving their answers.
-export const indexStoredFile = async (
+// Archive publication and snapshot validation take the archive lock. Remote
+// embedding never retains the previous/imported/committed conversation arrays
+// and never holds the shared archive lock.
+const indexCommittedArchive = async (
   collection: string,
-  sourceFile: string,
-  options: ChunkWriteOptions = {},
-): Promise<number> =>
-  withCollectionWriteLock(collection, async () => {
-    await ensureCollectionIndexProfile(collection, { createIfMissing: true });
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const snapshot = await withCollectionWriteLock(THREADS_TABLE, () =>
-        indexScope(collection, sourceFile),
-      );
-      const { where, reset, rows } = snapshot;
-      if (!rows.some((row) => row.indexPending && !['invalid', 'superseded'].includes(String(row.indexPending)))) return 0;
-      const full =
-        reset || rows.some((row) => row.indexPending === 'all' || row.indexPending === 'delete');
+  where: string,
+  chunkScope: string,
+  options: ChunkWriteOptions,
+  forceFull = false,
+  initialImport = false,
+): Promise<number> => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    options.signal?.throwIfAborted();
+    const snapshot = await withCollectionWriteLock(THREADS_TABLE, () => openArchiveSnapshot(where));
+    try {
+      const description = await describeArchiveSnapshot(snapshot.rows());
+      if (!description.pending && !forceFull) return 0;
+      const full = forceFull || description.full;
+      const vectorScope = full ? chunkScope : `(${chunkScope}) AND createdInThreadShelf = true`;
       try {
-        const invalid = invalidThreadRows(rows);
-        const vectorScope = reset
-          ? 'true'
-          : `sourceFile = '${escapeSqlString(sourceFile)}'${full ? '' : ' AND createdInThreadShelf = true'}`;
         await preserveEmbeddedRows(collection, vectorScope);
         await deleteEmbeddedRows(collection, vectorScope);
-        const indexableRows = rows.filter(
-          (row) => !['delete', 'reset', 'superseded'].includes(String(row.indexPending)),
+        const count = await streamThreadRowsToIndex(
+          collection, snapshot.rows(), options,
+          (chunk) => full || Boolean(chunk.createdInThreadShelf),
         );
-        const chunkCount = indexableRows.length
-          ? await streamThreadRowsToIndex(
-              collection,
-              indexableRows,
-              options,
-              (chunk) => full || Boolean(chunk.createdInThreadShelf),
-            )
-          : 0;
         const committed = await withCollectionWriteLock(THREADS_TABLE, async () => {
-          const current = await indexScope(collection, sourceFile);
-          if (
-            where !== current.where ||
-            snapshotFingerprint(rows) !== snapshotFingerprint(current.rows)
-          )
-            return false;
-          await acknowledgeIndexLocked(where, invalid);
+          if (description.fingerprint !== await currentScopeFingerprint(where)) return false;
+          await acknowledgeIndexLocked(where, invalidThreadRows(snapshot.rows()));
           return true;
         });
         if (committed) {
           await markCollectionIndexReady(collection);
-          return chunkCount;
+          return count;
         }
       } catch (error) {
+        // Initial import failures remain immediately recoverable, as before.
+        // The recovery runner owns ordinary retry backoff.
+        if (initialImport && !(error instanceof CloudflareRateLimitError)) throw error;
         await withCollectionWriteLock(THREADS_TABLE, async () => {
-          if (snapshotFingerprint(rows) !== snapshotFingerprint(await readThreadScope(where)))
-            return;
+          if (description.fingerprint !== await currentScopeFingerprint(where)) return;
           const rateLimited = error instanceof CloudflareRateLimitError;
-          const attempts = rateLimited
-            ? 0
-            : Math.max(0, ...rows.map((row) => Number(row.indexAttempts) || 0)) + 1;
+          const attempts = rateLimited ? 0 : description.attempts + 1;
           const tbl = await openTable(THREADS_TABLE);
           await tbl?.update({
             where: `(${where}) AND indexPending NOT IN ('', 'invalid', 'superseded')`,
@@ -1092,20 +1113,37 @@ export const indexStoredFile = async (
               indexRetryAt: rateLimited
                 ? Math.max(Date.now(), error.retryAt)
                 : Date.now() + Math.min(15_000 * 2 ** (attempts - 1), 3_600_000),
-              indexError: (error instanceof Error ? error.message : 'Indexing failed').slice(
-                0,
-                500,
-              ),
+              indexError: (error instanceof Error ? error.message : 'Indexing failed').slice(0, 500),
               ...activeIndexLedgerFields(),
             },
           });
         });
         throw error;
       }
+    } finally {
+      snapshot.close();
     }
-    throw new StoredThreadWriteError(
-      'Archive changed repeatedly while embedding; indexing remains pending',
-    );
+  }
+  throw new StoredThreadWriteError('Archive changed repeatedly while embedding; indexing remains pending');
+};
+
+export const indexStoredFile = async (
+  collection: string,
+  sourceFile: string,
+  options: ChunkWriteOptions = {},
+): Promise<number> =>
+  withCollectionWriteLock(collection, async () => {
+    await ensureCollectionIndexProfile(collection, { createIfMissing: true });
+    const collectionWhere = `collection = '${escapeSqlString(collection)}'`;
+    const reset = await withCollectionWriteLock(THREADS_TABLE, async () => {
+      const table = await openTable(THREADS_TABLE);
+      if (!table) return false;
+      await ensureThreadsSchema(table);
+      return (await table.countRows(`${collectionWhere} AND indexPending = 'reset'`)) > 0;
+    });
+    const where = reset ? collectionWhere : threadFileFilter(collection, sourceFile);
+    const chunkScope = reset ? 'true' : `sourceFile = '${escapeSqlString(sourceFile)}'`;
+    return indexCommittedArchive(collection, where, chunkScope, options, reset);
   });
 
 /** True only when the immutable delta's archive and vector publication were acknowledged. */

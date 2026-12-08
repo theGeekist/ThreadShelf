@@ -198,13 +198,14 @@ const ingestFilesInternal = async (
         providers,
       });
 
-      const raw = await readFile(filePath, 'utf-8');
+      let raw = await readFile(filePath, 'utf-8');
       opts.signal?.throwIfAborted();
 
       // Parse once, use for both detection and extraction
       let jsonData: unknown;
       try {
         jsonData = JSON.parse(raw);
+        raw = '';
       } catch {
         errors.push(`${filePath}: Invalid JSON`);
         processedFiles++;
@@ -214,7 +215,8 @@ const ingestFilesInternal = async (
       const provider = detectProvider(jsonData);
       providers[provider] = (providers[provider] || 0) + 1;
 
-      const parsed = parseConversationGroups(jsonData as string | object);
+      let parsed = parseConversationGroups(jsonData as string | object);
+      jsonData = undefined;
 
       if (parsed.error) {
         errors.push(`${filePath}: ${parsed.error}`);
@@ -244,11 +246,12 @@ const ingestFilesInternal = async (
         providers,
       });
 
-      const imported = { sourceFile: filePath, provider, conversations: parsed.conversations };
+      let imported: ImportedFile | undefined = { sourceFile: filePath, provider, conversations: parsed.conversations };
+      parsed = { conversations: [] };
       if (clearFirst) stagedFiles.push(imported);
       else {
         const previousTokens = totalTokens;
-        totalChunks += await replaceImportedFiles(collection, [imported], {
+        const indexing = replaceImportedFiles(collection, [imported], {
           signal: opts.signal,
           onEmbeddingProgress: (done, total, tokens) => {
             totalTokens = previousTokens + tokens;
@@ -271,6 +274,8 @@ const ingestFilesInternal = async (
             });
           },
         });
+        imported = undefined;
+        totalChunks += await indexing;
         ingestedFiles.push(filePath);
       }
     } catch (e) {

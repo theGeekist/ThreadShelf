@@ -421,3 +421,7 @@ documented in `docs/CLOUDFLARE_EMBEDDINGS.md`.
 `llamaCpp.projectorPaths` mapping, checks canonical paths against model roots,
 and validates inline images at `/v1`. Never infer vision from a model name or
 auto-pick an ambiguous projector. See `docs/VISION.md`; chat UI is text-only.
+
+### Import memory boundaries
+
+Archive publication and vector indexing are separate lifecycles. Do not retain parsed exports, previous rows or replacement arrays across remote embedding. After the atomic archive publication, index from a version-pinned LanceDB snapshot using asynchronous record-batch iteration and bounded embedding batches. Compare scoped fingerprints incrementally; do not sort full serialized row bodies. Close snapshot handles on every exit. Preserve durable pending markers and recovery. Atomic file replacement still materialises its reconciliation scope before publication; bounded input parsing and atomic streaming replacement remain separate work.
