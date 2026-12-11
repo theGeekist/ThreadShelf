@@ -775,6 +775,7 @@ const streamThreadRowsToIndex = async (
     source,
     signal: options.signal,
     maxBatchSize: EMBED_BATCH_SIZE,
+    maxWriteRows: 128,
     paddedTokenBudget: EMBED_BATCH_TOKEN_BUDGET,
     maxInputTokens,
     countTokens: limits.countTokens,

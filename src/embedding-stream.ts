@@ -13,6 +13,7 @@ export interface EmbeddingStreamOptions<Chunk extends { readonly text: string },
   readonly source: Iterable<Chunk> | AsyncIterable<Chunk>;
   readonly signal?: AbortSignal;
   readonly maxBatchSize: number;
+  readonly maxWriteRows?: number;
   readonly paddedTokenBudget: number;
   readonly maxInputTokens: number;
   readonly countTokens: (text: string) => number;
@@ -85,20 +86,47 @@ export const streamEmbeddingsToStore = async <Chunk extends { readonly text: str
     });
   };
 
+  // Provider token budgets and database write sizes are independent.
+  // A bounded sink retains only a small number of embedded rows and flushes
+  // the final partial batch on successful stream completion.
+  const writeLimit = options.maxWriteRows;
+  if (writeLimit !== undefined && (!Number.isSafeInteger(writeLimit) || writeLimit < 1)) {
+    throw new RangeError('maxWriteRows must be a positive integer');
+  }
+  let pendingRows: Row[] = [];
+  let pendingChunks: Chunk[] = [];
+  const flushWrites = async () => {
+    if (!pendingRows.length) return;
+    const rows = pendingRows;
+    const chunks = pendingChunks;
+    pendingRows = [];
+    pendingChunks = [];
+    options.signal?.throwIfAborted();
+    await options.writeBatch(rows);
+    chunksWritten += chunks.length;
+    await options.onBatchCommitted?.(chunksWritten, chunks);
+  };
+  const accept = async (batch: EmbeddedBatch<Chunk, Row>) => {
+    if (writeLimit === undefined) {
+      await options.writeBatch(batch.rows);
+      chunksWritten += batch.chunkCount;
+      await options.onBatchCommitted?.(chunksWritten, batch.chunks);
+      return;
+    }
+    for (let index = 0; index < batch.rows.length; index++) {
+      pendingRows.push(batch.rows[index]!);
+      pendingChunks.push(batch.chunks[index]!);
+      if (pendingRows.length >= writeLimit) await flushWrites();
+    }
+  };
   const sink = new Writable({
     objectMode: true,
     highWaterMark: STREAM_BATCH_HIGH_WATER_MARK,
     write(batch: EmbeddedBatch<Chunk, Row>, _encoding, callback) {
-      void options
-        .writeBatch(batch.rows)
-        .then(async () => {
-          chunksWritten += batch.chunkCount;
-          await options.onBatchCommitted?.(chunksWritten, batch.chunks);
-          callback();
-        })
-        .catch((error: Error) => {
-          callback(error);
-        });
+      void accept(batch).then(() => callback(), callback);
+    },
+    final(callback) {
+      void flushWrites().then(() => callback(), callback);
     },
   });
 

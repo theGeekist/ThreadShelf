@@ -43,6 +43,35 @@ describe('streamEmbeddingsToStore', () => {
     assert.deepEqual(committed, [['AAAA', 'BBBB'], ['CC', 'DDDD'], ['EE']]);
   });
 
+  it('coalesces inference batches into bounded independent database writes', async () => {
+    const chunks = Array.from({length: 11}, (_, i) => ({text: String(i)}));
+    const embedded = [], writes = [], progress = [];
+    const count = await streamEmbeddingsToStore({
+      source: chunks, maxBatchSize: 2, maxWriteRows: 4,
+      paddedTokenBudget: 10, maxInputTokens: 10, countTokens: t => t.length,
+      embedBatch: async batch => {embedded.push(batch.length);return batch.map(c=>c.text);},
+      writeBatch: async rows => {writes.push([...rows]);},
+      onBatchCommitted: (done,batch) => progress.push([done,batch.length]),
+    });
+    assert.equal(count,11);
+    assert.deepEqual(embedded,[2,2,2,2,2,1]);
+    assert.deepEqual(writes.map(rows=>rows.length),[4,4,3]);
+    assert.deepEqual(writes.flat(),chunks.map(c=>c.text));
+    assert.deepEqual(progress,[[4,4],[8,4],[11,3]]);
+  });
+
+  it('does not report uncommitted vectors after a database write fails', async () => {
+    const progress = [];
+    await assert.rejects(streamEmbeddingsToStore({
+      source: Array.from({length:6},(_,i)=>({text:String(i)})),
+      maxBatchSize:1,maxWriteRows:2,paddedTokenBudget:10,maxInputTokens:10,countTokens:t=>t.length,
+      embedBatch:async batch=>batch.map(c=>c.text),
+      writeBatch:async rows=>{if(rows[0]==='2')throw Error('write failed');},
+      onBatchCommitted:done=>progress.push(done),
+    }),/write failed/);
+    assert.deepEqual(progress,[2]);
+  });
+
   it('rejects chunks that exceed the active model context limit', async () => {
     await assert.rejects(
       streamEmbeddingsToStore({
