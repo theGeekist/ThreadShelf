@@ -205,9 +205,11 @@ const withEmbeddingCache = async <T>(
   fn: (cache: ReturnType<typeof createEmbeddingCache>) => Promise<T>,
 ): Promise<T> => {
   const profile = JSON.stringify([getEmbeddingModelIdentity(), 'normalized-v1-json-fallback']);
-  return withCollectionWriteLock(embeddingCacheTableName(profile), async () =>
-    fn(createEmbeddingCache(await getDb(), profile, getDimension())),
-  );
+  return withCollectionWriteLock(embeddingCacheTableName(profile), async () => {
+    const cache = createEmbeddingCache(await getDb(), profile, getDimension());
+    try { return await fn(cache); }
+    finally { cache.close(); }
+  });
 };
 
 const preserveEmbeddedRows = async (collection: string, where: string): Promise<void> => {
